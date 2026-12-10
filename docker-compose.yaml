@@ -7,6 +7,7 @@
 #   - airflow-apiserver ........ interfaz web en http://localhost:8080
 #   - airflow-scheduler ........ decide cuándo corre cada tarea y la ejecuta
 #   - airflow-dag-processor .... lee los archivos de la carpeta dags/
+#   - catalogo-db .............. base PostgreSQL auxiliar con el catálogo de volcanes
 #
 # Las credenciales de Redshift se leen del archivo .env (nunca van al repo).
 # =============================================================================
@@ -37,14 +38,24 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__FERNET_KEY: ""
     # Hora local para mostrar en la web
     AIRFLOW__CORE__DEFAULT_TIMEZONE: America/Argentina/Buenos_Aires
+    # Conexión a la base auxiliar del catálogo de volcanes (servicio catalogo-db).
+    # Es una base local de prueba, por eso la contraseña puede estar acá.
+    CATALOGO_HOST: catalogo-db
+    CATALOGO_PORT: "5432"
+    CATALOGO_DB: catalogo
+    CATALOGO_USER: catalogo
+    CATALOGO_PASSWORD: catalogo
   volumes:
     # Carpetas de la PC que se "comparten" con los contenedores
     - ./dags:/opt/airflow/dags
     - ./logs:/opt/airflow/logs
     - ./plugins:/opt/airflow/plugins
+    - ./data:/opt/airflow/data          # lista de volcanes (CSV)
   user: "${AIRFLOW_UID:-50000}:0"
   depends_on: &airflow-common-depends-on
     postgres:
+      condition: service_healthy
+    catalogo-db:
       condition: service_healthy
 
 services:
@@ -58,6 +69,25 @@ services:
       - postgres-db-volume:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  # Base PostgreSQL auxiliar: guarda el catálogo de volcanes (tabla "volcanes").
+  # Desde la PC se puede consultar en localhost:5433 (usuario/clave: catalogo).
+  catalogo-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: catalogo
+      POSTGRES_PASSWORD: catalogo
+      POSTGRES_DB: catalogo
+    ports:
+      - "5433:5432"
+    volumes:
+      - catalogo-db-volume:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "catalogo"]
       interval: 10s
       retries: 5
       start_period: 5s
@@ -106,3 +136,4 @@ services:
 
 volumes:
   postgres-db-volume:
+  catalogo-db-volume:

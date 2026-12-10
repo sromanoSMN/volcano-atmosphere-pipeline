@@ -1,4 +1,8 @@
-"""Muestra un resumen de los datos cargados por el DAG en Redshift."""
+"""Muestra un resumen de los datos cargados por el DAG en Redshift.
+
+  1. Por día: cuántos volcanes y cuántas filas hay.
+  2. Del último día: los 10 volcanes con mayor SO2 máximo.
+"""
 
 import os
 
@@ -20,41 +24,65 @@ conn = psycopg2.connect(
 )
 
 # "schema"."tabla" bien escrito (el schema empieza con un número)
-tabla = sql.Identifier(os.getenv("REDSHIFT_SCHEMA"), "volcano_air_quality_hourly")
+schema = os.getenv("REDSHIFT_SCHEMA")
+hechos = sql.Identifier(schema, "fact_calidad_aire_horaria")
+dim = sql.Identifier(schema, "dim_volcan")
 
-# 3. Contar filas por volcán y por día, con el máximo de cada variable
-consulta = sql.SQL(
+# 3a. Resumen por día
+por_dia = sql.SQL(
     """
-    SELECT volcan,
-           TRUNC(fecha_hora_utc)        AS dia,
-           COUNT(*)                     AS horas,
-           MAX(sulphur_dioxide)         AS so2_max,
-           MAX(dust)                    AS polvo_max,
-           MAX(aerosol_optical_depth)   AS aod_max
-    FROM {tabla}
-    GROUP BY volcan, dia
-    ORDER BY dia, volcan;
+    SELECT TRUNC(fecha_hora_utc)          AS dia,
+           COUNT(DISTINCT numero_volcan)  AS volcanes,
+           COUNT(*)                       AS filas
+    FROM {hechos}
+    GROUP BY dia
+    ORDER BY dia;
     """
-).format(tabla=tabla)
+).format(hechos=hechos)
+
+# 3b. Último día: los 10 volcanes con más SO2.
+# El JOIN une cada medición con los datos del volcán (esquema estrella).
+top_so2 = sql.SQL(
+    """
+    SELECT d.nombre,
+           d.pais,
+           MAX(f.sulphur_dioxide)         AS so2_max,
+           MAX(f.dust)                    AS polvo_max,
+           MAX(f.aerosol_optical_depth)   AS aod_max
+    FROM {hechos} f
+    JOIN {dim} d ON d.numero_volcan = f.numero_volcan
+    WHERE TRUNC(f.fecha_hora_utc) = (SELECT MAX(TRUNC(fecha_hora_utc)) FROM {hechos})
+    GROUP BY d.nombre, d.pais
+    ORDER BY so2_max DESC NULLS LAST
+    LIMIT 10;
+    """
+).format(hechos=hechos, dim=dim)
 
 with conn.cursor() as cur:
-    cur.execute(consulta)
-    filas = cur.fetchall()
+    cur.execute(por_dia)
+    dias = cur.fetchall()
+    cur.execute(top_so2)
+    top = cur.fetchall()
 
 conn.close()
 
-# 4. Mostrar el resultado como tabla ("-" si la API no trajo el dato)
+
+# 4. Mostrar los resultados ("-" si la API no trajo el dato)
 def formato(valor, ancho, decimales):
     return f"{'-':>{ancho}}" if valor is None else f"{valor:>{ancho}.{decimales}f}"
 
 
-print(
-    f"{'volcán':<25}{'día':<12}{'horas':>6}"
-    f"{'SO2 máx':>10}{'polvo máx':>11}{'AOD máx':>9}"
-)
-for volcan, dia, horas, so2, polvo, aod in filas:
-    print(
-        f"{volcan:<25}{str(dia):<12}{horas:>6}"
-        f"{formato(so2, 10, 1)}{formato(polvo, 11, 1)}{formato(aod, 9, 2)}"
-    )
-print(f"Total: {sum(f[2] for f in filas)} filas")
+print("Datos por día")
+print(f"{'día':<12}{'volcanes':>9}{'filas':>8}")
+for dia, volcanes, filas in dias:
+    print(f"{str(dia):<12}{volcanes:>9}{filas:>8}")
+print(f"Total: {sum(d[2] for d in dias)} filas\n")
+
+if dias:
+    print(f"Top 10 de SO2 máximo del {dias[-1][0]}")
+    print(f"{'volcán':<30}{'país':<18}{'SO2 máx':>9}{'polvo máx':>11}{'AOD máx':>9}")
+    for nombre, pais, so2, polvo, aod in top:
+        print(
+            f"{nombre[:29]:<30}{(pais or '')[:17]:<18}"
+            f"{formato(so2, 9, 1)}{formato(polvo, 11, 1)}{formato(aod, 9, 2)}"
+        )
