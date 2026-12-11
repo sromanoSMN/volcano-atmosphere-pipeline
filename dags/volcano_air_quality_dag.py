@@ -99,7 +99,8 @@ def vacio_a_none(valor):
     dag_id="volcano_air_quality",
     schedule="@daily",                 # una vez por día, a medianoche
     start_date=datetime(2026, 12, 1),
-    catchup=False,                     # no recuperar días anteriores al activarlo
+    catchup=True,                      # completar los días que faltan (ej. si la PC estuvo apagada)
+    max_active_runs=1,                 # de a un día por vez, en orden
     default_args={"retries": 2, "retry_delay": timedelta(minutes=5)},
     tags=["volcanes", "open-meteo"],
 )
