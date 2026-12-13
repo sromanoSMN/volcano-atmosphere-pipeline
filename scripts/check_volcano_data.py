@@ -1,6 +1,7 @@
 """Muestra un resumen de los datos cargados por el DAG en Redshift.
 
-  1. Por día: cuántos volcanes y cuántas filas hay.
+  1. Por día: cuántas filas hay en cada capa (stg_ crudo, fact_ limpio,
+     mart_ resumen) y cuántos volcanes.
   2. Del último día del data mart (mart_volcan_diario): los 10 volcanes con
      mayor SO2 máximo. Así se "consume" el resultado del pipeline.
 """
@@ -26,20 +27,30 @@ conn = psycopg2.connect(
 
 # "schema"."tabla" bien escrito (el schema empieza con un número)
 schema = os.getenv("REDSHIFT_SCHEMA")
+stg = sql.Identifier(schema, "stg_calidad_aire_horaria")
 hechos = sql.Identifier(schema, "fact_calidad_aire_horaria")
 mart = sql.Identifier(schema, "mart_volcan_diario")
 
-# 3a. Resumen por día
+# 3a. Resumen por día de las 3 capas.
+# Se cuenta cada tabla por separado y se juntan por día (LEFT JOIN: si una capa
+# no tiene un día, aparece vacío).
 por_dia = sql.SQL(
     """
-    SELECT TRUNC(fecha_hora_utc)          AS dia,
-           COUNT(DISTINCT numero_volcan)  AS volcanes,
-           COUNT(*)                       AS filas
-    FROM {hechos}
-    GROUP BY dia
-    ORDER BY dia;
+    WITH f AS (
+        SELECT TRUNC(fecha_hora_utc) AS dia,
+               COUNT(DISTINCT numero_volcan) AS volcanes,
+               COUNT(*) AS filas
+        FROM {hechos} GROUP BY 1
+    ),
+    s AS (SELECT dia, COUNT(*) AS filas FROM {stg} GROUP BY 1),
+    m AS (SELECT dia, COUNT(*) AS filas FROM {mart} GROUP BY 1)
+    SELECT f.dia, f.volcanes, s.filas, f.filas, m.filas
+    FROM f
+    LEFT JOIN s ON s.dia = f.dia
+    LEFT JOIN m ON m.dia = f.dia
+    ORDER BY f.dia;
     """
-).format(hechos=hechos)
+).format(hechos=hechos, stg=stg, mart=mart)
 
 # 3b. Último día del data mart: los 10 volcanes con más SO2.
 # El mart ya tiene el resumen diario por volcán (con nombre y país),
@@ -72,11 +83,14 @@ def formato(valor, ancho, decimales):
     return f"{'-':>{ancho}}" if valor is None else f"{valor:>{ancho}.{decimales}f}"
 
 
-print("Datos por día")
-print(f"{'día':<12}{'volcanes':>10}{'filas':>8}")
-for dia, volcanes, filas in dias:
-    print(f"{str(dia):<12}{volcanes:>10}{filas:>8}")
-print(f"Total: {sum(d[2] for d in dias)} filas\n")
+print("Datos por día (filas en cada capa)")
+print(f"{'día':<12}{'volcanes':>10}{'stg_':>8}{'fact_':>8}{'mart_':>8}")
+for dia, volcanes, filas_stg, filas_fact, filas_mart in dias:
+    print(
+        f"{str(dia):<12}{volcanes:>10}{filas_stg or '-':>8}"
+        f"{filas_fact:>8}{filas_mart or '-':>8}"
+    )
+print(f"Total en fact_: {sum(d[3] for d in dias)} filas\n")
 
 if top:
     print(f"Top 10 de SO2 máximo del {top[0][0]} (data mart)")
