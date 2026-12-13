@@ -10,7 +10,9 @@ Una vez por día:
   4. cargar_dim_volcan ..... copia el catálogo a dim_volcan (reemplaza todo)
   5. extraer ............... pide a Open-Meteo los datos horarios del día anterior
                              para todos los volcanes (de a grupos, no uno por uno)
-  6. cargar_hechos ......... borra lo que hubiera de ese día y vuelve a insertar
+  6. validar ............... checks de calidad de los datos (ver dags/calidad.py):
+                             si hay errores la tarea falla y no se carga nada
+  7. cargar_hechos ......... borra lo que hubiera de ese día y vuelve a insertar
                              (para no duplicar filas)
 
 Los datos son de un modelo de calidad del aire (CAMS - Copernicus Atmosphere
@@ -26,7 +28,9 @@ import requests
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
+from airflow.exceptions import AirflowFailException
 from airflow.sdk import dag, get_current_context, task
+from calidad import validar_filas
 
 # ---------------------------------------------------------------------------
 # Configuración
@@ -282,6 +286,25 @@ def volcano_air_quality():
         return {"dia": dia, "filas": filas}
 
     @task
+    def validar(datos, volcanes):
+        numeros_catalogo = {v["numero_volcan"] for v in volcanes}
+        errores, avisos = validar_filas(datos["filas"], datos["dia"], numeros_catalogo)
+
+        for aviso in avisos:
+            print(f"AVISO - {aviso}")
+        for error in errores:
+            print(f"ERROR - {error}")
+
+        if errores:
+            # Falla sin reintentar: reintentar no arregla datos malos
+            raise AirflowFailException(
+                f"{len(errores)} checks de calidad con error: no se cargan los datos"
+            )
+
+        print(f"Checks de calidad OK ({len(avisos)} avisos): {len(datos['filas'])} filas")
+        return datos
+
+    @task
     def cargar_hechos(datos):
         dia = datos["dia"]
         filas = datos["filas"]
@@ -312,7 +335,8 @@ def volcano_air_quality():
     tablas_listas >> dimension
 
     datos = extraer(volcanes)
-    hechos = cargar_hechos(datos)
+    datos_validados = validar(datos, volcanes)
+    hechos = cargar_hechos(datos_validados)
     tablas_listas >> hechos
 
 

@@ -67,22 +67,29 @@ with conn.cursor() as cur:
 conn.close()
 
 
-# 4. Mostrar los resultados ("-" si la API no trajo el dato)
+# 4. Mostrar los resultados ("-" si la API no trajo el dato).
+# Las unidades van en el encabezado de cada columna:
+#   SO2 y polvo en µg/m³ (microgramos por metro cúbico);
+#   AOD no tiene unidad (es adimensional).
 def formato(valor, ancho, decimales):
+    # ">" alinea a la derecha: así los decimales quedan uno debajo del otro
     return f"{'-':>{ancho}}" if valor is None else f"{valor:>{ancho}.{decimales}f}"
 
 
 print("Datos por día")
-print(f"{'día':<12}{'volcanes':>9}{'filas':>8}")
+print(f"{'día':<12}{'volcanes':>10}{'filas':>8}")
 for dia, volcanes, filas in dias:
-    print(f"{str(dia):<12}{volcanes:>9}{filas:>8}")
+    print(f"{str(dia):<12}{volcanes:>10}{filas:>8}")
 print(f"Total: {sum(d[2] for d in dias)} filas\n")
 
 if dias:
     print(f"Top 10 de SO2 máximo del {dias[-1][0]}")
-    print(f"{'volcán':<30}{'país':<18}{'SO2 máx':>9}{'polvo máx':>11}{'AOD máx':>9}")
+    print(
+        f"{'volcán':<30}{'país':<18}"
+        f"{'SO2 máx (µg/m³)':>17}{'polvo máx (µg/m³)':>19}{'AOD máx (sin unidad)':>22}"
+    )
     for nombre, pais, so2, polvo, aod in top:
         print(
             f"{nombre[:29]:<30}{(pais or '')[:17]:<18}"
-            f"{formato(so2, 9, 1)}{formato(polvo, 11, 1)}{formato(aod, 9, 2)}"
+            f"{formato(so2, 17, 1)}{formato(polvo, 19, 1)}{formato(aod, 22, 2)}"
         )
