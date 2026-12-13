@@ -1,7 +1,8 @@
 """Muestra un resumen de los datos cargados por el DAG en Redshift.
 
   1. Por día: cuántos volcanes y cuántas filas hay.
-  2. Del último día: los 10 volcanes con mayor SO2 máximo.
+  2. Del último día del data mart (mart_volcan_diario): los 10 volcanes con
+     mayor SO2 máximo. Así se "consume" el resultado del pipeline.
 """
 
 import os
@@ -26,7 +27,7 @@ conn = psycopg2.connect(
 # "schema"."tabla" bien escrito (el schema empieza con un número)
 schema = os.getenv("REDSHIFT_SCHEMA")
 hechos = sql.Identifier(schema, "fact_calidad_aire_horaria")
-dim = sql.Identifier(schema, "dim_volcan")
+mart = sql.Identifier(schema, "mart_volcan_diario")
 
 # 3a. Resumen por día
 por_dia = sql.SQL(
@@ -40,23 +41,18 @@ por_dia = sql.SQL(
     """
 ).format(hechos=hechos)
 
-# 3b. Último día: los 10 volcanes con más SO2.
-# El JOIN une cada medición con los datos del volcán (esquema estrella).
+# 3b. Último día del data mart: los 10 volcanes con más SO2.
+# El mart ya tiene el resumen diario por volcán (con nombre y país),
+# así que no hace falta calcular nada ni hacer JOIN.
 top_so2 = sql.SQL(
     """
-    SELECT d.nombre,
-           d.pais,
-           MAX(f.sulphur_dioxide)         AS so2_max,
-           MAX(f.dust)                    AS polvo_max,
-           MAX(f.aerosol_optical_depth)   AS aod_max
-    FROM {hechos} f
-    JOIN {dim} d ON d.numero_volcan = f.numero_volcan
-    WHERE TRUNC(f.fecha_hora_utc) = (SELECT MAX(TRUNC(fecha_hora_utc)) FROM {hechos})
-    GROUP BY d.nombre, d.pais
+    SELECT dia, nombre, pais, so2_max, hora_so2_max, polvo_max, aod_max
+    FROM {mart}
+    WHERE dia = (SELECT MAX(dia) FROM {mart})
     ORDER BY so2_max DESC NULLS LAST
     LIMIT 10;
     """
-).format(hechos=hechos, dim=dim)
+).format(mart=mart)
 
 with conn.cursor() as cur:
     cur.execute(por_dia)
@@ -82,14 +78,20 @@ for dia, volcanes, filas in dias:
     print(f"{str(dia):<12}{volcanes:>10}{filas:>8}")
 print(f"Total: {sum(d[2] for d in dias)} filas\n")
 
-if dias:
-    print(f"Top 10 de SO2 máximo del {dias[-1][0]}")
+if top:
+    print(f"Top 10 de SO2 máximo del {top[0][0]} (data mart)")
+    # Encabezado en dos renglones: nombre de la columna y, abajo, su unidad
     print(
-        f"{'volcán':<30}{'país':<18}"
-        f"{'SO2 máx (µg/m³)':>17}{'polvo máx (µg/m³)':>19}{'AOD máx (sin unidad)':>22}"
+        f"{'volcán':<24}{'país':<17}{'SO2 máx':>10}{'hora SO2 máx':>14}"
+        f"{'polvo máx':>11}{'AOD máx':>14}"
     )
-    for nombre, pais, so2, polvo, aod in top:
+    print(f"{'':<41}{'(µg/m³)':>10}{'(UTC)':>14}{'(µg/m³)':>11}{'(sin unidad)':>14}")
+    for _, nombre, pais, so2, hora, polvo, aod in top:
+        hora_texto = hora.strftime("%H:%M") if hora else "-"
         print(
-            f"{nombre[:29]:<30}{(pais or '')[:17]:<18}"
-            f"{formato(so2, 17, 1)}{formato(polvo, 19, 1)}{formato(aod, 22, 2)}"
+            f"{nombre[:23]:<24}{(pais or '')[:16]:<17}"
+            f"{formato(so2, 10, 1)}{hora_texto:>14}"
+            f"{formato(polvo, 11, 1)}{formato(aod, 14, 2)}"
         )
+else:
+    print("El data mart todavía está vacío: se llena con la próxima corrida del DAG.")
