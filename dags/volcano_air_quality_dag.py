@@ -1,34 +1,44 @@
-"""DAG: calidad del aire sobre volcanes (catálogo PostgreSQL + Open-Meteo -> Redshift).
+"""DAG de calidad del aire sobre los volcanes del VAAC Buenos Aires.
 
-Sigue el enfoque ELT: primero se CARGA el dato crudo y después se TRANSFORMA
-con SQL dentro de Redshift. Las capas se distinguen por el prefijo de cada tabla:
+Integra el catálogo de volcanes (base PostgreSQL auxiliar) con los datos del
+modelo CAMS (Copernicus Atmosphere Monitoring Service) que publica Open-Meteo,
+y los almacena en Redshift.
 
-  stg_  (crudo) ...... stg_calidad_aire_horaria: lo que llega de Open-Meteo, tal cual
-  dim_ / fact_ ....... dim_volcan y fact_calidad_aire_horaria: datos limpios y
-                       validados (esquema estrella)
-  mart_ (resumen) .... mart_volcan_diario: una fila por volcán y por día, lista
-                       para consultar
+El proyecto sigue un enfoque ELT: el dato crudo se carga primero y luego se
+transforma con SQL dentro de Redshift. Las capas se identifican por el prefijo
+de cada tabla:
 
-Una vez por día:
-  1. actualizar_catalogo ... carga/actualiza la lista de volcanes (data/volcanes_vaac_buenos_aires.csv)
-                             en la base PostgreSQL auxiliar (tabla "volcanes")
-  2. leer_catalogo ......... lee de esa base los volcanes a procesar
-  3. crear_tablas .......... crea en Redshift las tablas de las 3 capas si no existen
-  4. cargar_dim_volcan ..... copia el catálogo a dim_volcan (reemplaza todo)
-  5. extraer ............... pide a Open-Meteo los datos horarios del día anterior
-                             para todos los volcanes (de a grupos, no uno por uno)
-  6. cargar_stg ............ guarda esos datos crudos, sin cambios, en stg_
-  7. validar ............... checks de calidad de los datos (ver dags/calidad.py):
-                             si hay errores la tarea falla y no se carga nada más
-  8. cargar_hechos ......... con SQL, pasa el día de stg_ a fact_ (convierte la hora
-                             de texto a fecha y hora)
-  9. cargar_mart ........... con SQL, resume el día por volcán en mart_volcan_diario
+  - stg_: datos crudos, tal como los entrega Open-Meteo
+    (stg_calidad_aire_horaria).
+  - dim_ y fact_: datos validados, organizados en un esquema estrella
+    (dim_volcan y fact_calidad_aire_horaria).
+  - mart_: resumen diario por volcán, preparado para su consulta
+    (mart_volcan_diario).
 
-Cada carga borra primero lo que hubiera de ese día y vuelve a insertar, así
-re-ejecutar un día no duplica filas (carga idempotente).
+Tareas, en el orden en que se ejecutan cada día:
 
-Los datos son de un modelo de calidad del aire (CAMS - Copernicus Atmosphere
-Monitoring Service), no mediciones de ceniza volcánica.
+  1- actualizar_catalogo: carga o actualiza la lista de volcanes
+     (data/volcanes_vaac_buenos_aires.csv) en la tabla "volcanes" de la base
+     auxiliar.
+  2- leer_catalogo: obtiene de esa base los volcanes a procesar.
+  3- crear_tablas: crea en Redshift las tablas de las tres capas, si no existen.
+  4- cargar_dim_volcan: copia el catálogo completo a dim_volcan.
+  5- extraer: solicita a Open-Meteo los datos horarios del día anterior para
+     todos los volcanes, por grupos.
+  6- cargar_stg: guarda los datos crudos, sin modificaciones, en stg_.
+  7- validar: aplica los checks de calidad (ver dags/calidad.py). Ante un
+     error, la tarea falla y no se continúa con la carga.
+  8- cargar_hechos: transforma con SQL el día de stg_ a fact_ (conversión de
+     la hora de texto a fecha y hora).
+  9- cargar_mart: calcula con SQL el resumen diario por volcán en
+     mart_volcan_diario.
+
+Cada carga elimina primero los datos del día y luego los vuelve a insertar. De
+este modo, volver a ejecutar un día no genera filas duplicadas (carga
+idempotente).
+
+Los datos provienen de un modelo de calidad del aire y no constituyen
+mediciones de ceniza volcánica.
 """
 
 import csv
@@ -48,19 +58,19 @@ from calidad import validar_filas
 # Configuración
 # ---------------------------------------------------------------------------
 
-# Lista de volcanes vigilados por el VAAC Buenos Aires (fuente: Smithsonian GVP,
-# planilla provista por el SMN). La carpeta data/ del repo se ve dentro de los
+# Volcanes vigilados por el VAAC Buenos Aires (fuente: Smithsonian GVP, planilla
+# provista por el SMN). La carpeta data/ del repositorio se monta en los
 # contenedores como /opt/airflow/data.
 ARCHIVO_CATALOGO = "/opt/airflow/data/volcanes_vaac_buenos_aires.csv"
 
-# Variables que pedimos a la Air Quality API de Open-Meteo:
-# dióxido de azufre - SO2, polvo en suspensión, espesor óptico de aerosoles - AOD
+# Variables solicitadas a la Air Quality API de Open-Meteo: dióxido de azufre
+# (SO2), polvo en suspensión y espesor óptico de aerosoles (AOD).
 VARIABLES = ["sulphur_dioxide", "dust", "aerosol_optical_depth"]
 
 URL_AIR_QUALITY = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
-# Cuántos volcanes pedimos en cada consulta a Open-Meteo
-# (la API acepta varias coordenadas separadas por coma)
+# Cantidad de volcanes por consulta a Open-Meteo. La API admite varias
+# coordenadas separadas por coma, lo que reduce la cantidad de llamadas.
 VOLCANES_POR_CONSULTA = 50
 
 TABLA_STG = "stg_calidad_aire_horaria"
@@ -75,7 +85,7 @@ TABLA_MART = "mart_volcan_diario"
 
 
 def conectar_catalogo():
-    """Abre una conexión a la base PostgreSQL auxiliar (servicio catalogo-db)."""
+    """Abre una conexión con la base PostgreSQL auxiliar (servicio catalogo-db)."""
     return psycopg2.connect(
         host=os.environ["CATALOGO_HOST"],
         port=int(os.environ.get("CATALOGO_PORT", "5432")),
@@ -87,7 +97,7 @@ def conectar_catalogo():
 
 
 def conectar_redshift():
-    """Abre una conexión a Redshift con las variables del archivo .env."""
+    """Abre una conexión con Redshift a partir de las variables del archivo .env."""
     return psycopg2.connect(
         host=os.environ["REDSHIFT_HOST"],
         port=int(os.environ.get("REDSHIFT_PORT", "5439")),
@@ -99,12 +109,15 @@ def conectar_redshift():
 
 
 def tabla_redshift(nombre):
-    """Devuelve "schema"."tabla" bien escrito (el schema empieza con un número)."""
+    """Devuelve el nombre completo "schema"."tabla".
+
+    Se utilizan comillas porque el nombre del schema comienza con un número.
+    """
     return sql.Identifier(os.environ["REDSHIFT_SCHEMA"], nombre)
 
 
 def vacio_a_none(valor):
-    """En el CSV las celdas vacías llegan como "": en la base van como NULL."""
+    """Convierte las celdas vacías del CSV ("") en NULL para la base de datos."""
     return valor if valor != "" else None
 
 
@@ -115,10 +128,10 @@ def vacio_a_none(valor):
 
 @dag(
     dag_id="volcano_air_quality",
-    schedule="@daily",                 # una vez por día, a medianoche
+    schedule="@daily",                 # ejecución diaria, a medianoche
     start_date=datetime(2026, 12, 1),
-    catchup=True,                      # completar los días que faltan (ej. si la PC estuvo apagada)
-    max_active_runs=1,                 # de a un día por vez, en orden
+    catchup=True,                      # completa los días pendientes (ej. si la PC estuvo apagada)
+    max_active_runs=1,                 # un día por vez, en orden cronológico
     default_args={"retries": 2, "retry_delay": timedelta(minutes=5)},
     tags=["volcanes", "open-meteo"],
 )
@@ -135,13 +148,13 @@ def volcano_air_quality():
                 pais              VARCHAR(100),
                 altura_nivel_mar  INTEGER,              -- altura del cráter, en metros
                 vaac              VARCHAR(50),
-                nivel_alerta      VARCHAR(30),          -- para completar más adelante
-                estado            VARCHAR(50)           -- para completar más adelante
+                nivel_alerta      VARCHAR(30),          -- a completar en una etapa posterior
+                estado            VARCHAR(50)           -- a completar en una etapa posterior
             );
         """
 
-        # Si el volcán ya existe, se actualizan sus datos fijos.
-        # nivel_alerta y estado NO se pisan, por si se completaron a mano en la base.
+        # Si el volcán ya existe, se actualizan sus datos fijos. Los campos nivel_alerta
+        # y estado no se modifican, ya que pueden haberse completado manualmente en la base.
         insertar_o_actualizar = """
             INSERT INTO volcanes (numero_volcan, nombre, latitud, longitud, pais,
                                   altura_nivel_mar, vaac, nivel_alerta, estado)
@@ -172,7 +185,7 @@ def volcano_air_quality():
             ]
 
         conn = conectar_catalogo()
-        with conn, conn.cursor() as cur:   # "with conn" hace el COMMIT al final
+        with conn, conn.cursor() as cur:   # "with conn" confirma la transacción (COMMIT) al finalizar
             cur.execute(crear)
             execute_values(cur, insertar_o_actualizar, filas)
         conn.close()
@@ -218,7 +231,7 @@ def volcano_air_quality():
         crear_hechos = sql.SQL(
             """
             CREATE TABLE IF NOT EXISTS {tabla} (
-                numero_volcan          INTEGER,    -- une con dim_volcan
+                numero_volcan          INTEGER,    -- relación con dim_volcan
                 fecha_hora_utc         TIMESTAMP,
                 sulphur_dioxide        FLOAT,      -- SO2, µg/m³
                 dust                   FLOAT,      -- polvo, µg/m³
@@ -228,14 +241,14 @@ def volcano_air_quality():
             """
         ).format(tabla=tabla_redshift(TABLA_HECHOS))
 
-        # Capa cruda: los datos como llegan de Open-Meteo. La hora queda como
-        # texto ("2026-12-08T13:00"), igual que en la respuesta de la API.
+        # Capa cruda: datos tal como los entrega Open-Meteo. La hora se conserva como
+        # texto ("2026-12-08T13:00"), en el mismo formato de la respuesta de la API.
         crear_stg = sql.SQL(
             """
             CREATE TABLE IF NOT EXISTS {tabla} (
                 dia                    DATE,         -- día procesado
                 numero_volcan          INTEGER,
-                fecha_hora_utc         VARCHAR(20),  -- texto, tal como llega
+                fecha_hora_utc         VARCHAR(20),  -- texto, en el formato original de la API
                 sulphur_dioxide        FLOAT,
                 dust                   FLOAT,
                 aerosol_optical_depth  FLOAT,
@@ -244,8 +257,8 @@ def volcano_air_quality():
             """
         ).format(tabla=tabla_redshift(TABLA_STG))
 
-        # Data mart: resumen diario por volcán, con nombre y país incluidos
-        # para poder consultarlo sin hacer JOIN.
+        # Data mart: resumen diario por volcán. Incluye nombre y país para que pueda
+        # consultarse sin necesidad de un JOIN.
         crear_mart = sql.SQL(
             """
             CREATE TABLE IF NOT EXISTS {tabla} (
@@ -274,7 +287,7 @@ def volcano_air_quality():
 
     @task
     def cargar_dim_volcan(volcanes):
-        # La dimensión es chica (143 filas): se borra y se vuelve a cargar entera
+        # La dimensión tiene 143 filas, por lo que se reemplaza completa en cada ejecución.
         borrar = sql.SQL("DELETE FROM {tabla};").format(tabla=tabla_redshift(TABLA_DIM))
         insertar = sql.SQL(
             "INSERT INTO {tabla} (numero_volcan, nombre, latitud, longitud, pais, "
@@ -296,14 +309,14 @@ def volcano_air_quality():
 
     @task
     def extraer(volcanes):
-        # Día a procesar: el día anterior a la fecha de la ejecución
+        # Día a procesar: el anterior a la fecha lógica de la ejecución.
         contexto = get_current_context()
         fecha_ejecucion = contexto.get("logical_date") or datetime.now()
         dia = (fecha_ejecucion - timedelta(days=1)).strftime("%Y-%m-%d")
         print(f"Procesando el día {dia} para {len(volcanes)} volcanes")
 
         filas = []
-        # Recorremos la lista de a grupos de VOLCANES_POR_CONSULTA
+        # La consulta se realiza por grupos de VOLCANES_POR_CONSULTA volcanes.
         for inicio in range(0, len(volcanes), VOLCANES_POR_CONSULTA):
             grupo = volcanes[inicio:inicio + VOLCANES_POR_CONSULTA]
             parametros = {
@@ -315,18 +328,19 @@ def volcano_air_quality():
                 "timezone": "UTC",
             }
             respuesta = requests.get(URL_AIR_QUALITY, params=parametros, timeout=60)
-            respuesta.raise_for_status()      # si la API falla, la tarea falla
+            respuesta.raise_for_status()      # ante un error de la API, la tarea falla
             resultado = respuesta.json()
 
-            # Con varias coordenadas la API devuelve una lista (una respuesta por
-            # volcán, en el mismo orden); con una sola, devuelve un único objeto.
+            # Con varias coordenadas, la API devuelve una lista con una respuesta por
+            # volcán, en el mismo orden de la consulta. Con una sola coordenada, devuelve
+            # un único objeto.
             if isinstance(resultado, dict):
                 resultado = [resultado]
 
             for volcan, datos_volcan in zip(grupo, resultado):
                 horario = datos_volcan["hourly"]
-                # Listas paralelas: una de horas y una por variable.
-                # La hora se guarda tal como llega ("2026-12-08T13:00"): es dato crudo.
+                # La respuesta contiene listas paralelas: una de horas y una por variable.
+                # La hora se guarda sin modificaciones, por tratarse de un dato crudo.
                 for i, hora in enumerate(horario["time"]):
                     filas.append(
                         [volcan["numero_volcan"], hora]
@@ -339,7 +353,8 @@ def volcano_air_quality():
 
     @task
     def cargar_stg(datos):
-        # Capa cruda: se guarda todo lo que llegó, sin revisar ni transformar
+        # Capa cruda: se almacenan todos los datos recibidos, sin validación ni
+        # transformación.
         dia = datos["dia"]
         filas = [[dia] + fila for fila in datos["filas"]]
 
@@ -369,8 +384,8 @@ def volcano_air_quality():
             print(f"ERROR - {error}")
 
         if errores:
-            # Falla sin reintentar: reintentar no arregla datos malos.
-            # Los datos crudos quedan en stg_ para poder revisarlos.
+            # La tarea falla sin reintentos, ya que un nuevo intento no corrige datos
+            # erróneos. Los datos crudos permanecen en stg_ para su revisión.
             raise AirflowFailException(
                 f"{len(errores)} checks de calidad con error: no se cargan los datos"
             )
@@ -380,8 +395,9 @@ def volcano_air_quality():
 
     @task
     def cargar_hechos(dia):
-        # Transformación con SQL dentro de Redshift (la "T" de ELT):
-        # de stg_ a fact_, convirtiendo la hora de texto a fecha y hora.
+        # Transformación con SQL dentro de Redshift (etapa T del enfoque ELT): los
+        # datos del día pasan de stg_ a fact_ y la hora se convierte de texto a fecha
+        # y hora.
         borrar = sql.SQL(
             "DELETE FROM {hechos} WHERE TRUNC(fecha_hora_utc) = %s;"
         ).format(hechos=tabla_redshift(TABLA_HECHOS))
@@ -435,7 +451,7 @@ def volcano_air_quality():
                 FROM datos_dia
                 GROUP BY numero_volcan
             ),
-            hora_max AS (                 -- primera hora en que el SO2 llegó al máximo
+            hora_max AS (                 -- primera hora en que el SO2 alcanzó el máximo
                 SELECT d.numero_volcan,
                        MIN(d.fecha_hora_utc) AS hora_so2_max
                 FROM datos_dia d
@@ -464,7 +480,7 @@ def volcano_air_quality():
         conn.close()
         print(f"{TABLA_MART}: {cantidad} volcanes resumidos del día {dia}")
 
-    # Orden de las tareas
+    # Dependencias entre tareas
     catalogo_listo = actualizar_catalogo()
     volcanes = leer_catalogo()
     tablas_listas = crear_tablas()
@@ -478,11 +494,11 @@ def volcano_air_quality():
     tablas_listas >> stg
 
     dia_validado = validar(datos, volcanes)
-    stg >> dia_validado                # se valida después de guardar el crudo
+    stg >> dia_validado                # la validación se realiza después de guardar el dato crudo
 
     dia_en_hechos = cargar_hechos(dia_validado)
     mart = cargar_mart(dia_en_hechos)
-    dimension >> mart                  # el mart usa nombre y país de dim_volcan
+    dimension >> mart                  # el mart toma nombre y país de dim_volcan
 
 
 volcano_air_quality()

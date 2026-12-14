@@ -1,15 +1,15 @@
-"""Prueba la conexión a Redshift usando las credenciales del archivo .env."""
+"""Prueba de conexión a Redshift con las credenciales del archivo .env."""
 
 import os
 
 import psycopg2
 from dotenv import load_dotenv
 
-# 1. Leer las variables del archivo .env
+# 1- Lectura de las variables del archivo .env
 load_dotenv()
 schema = os.getenv("REDSHIFT_SCHEMA")
 
-# 2. Abrir la conexión con Redshift
+# 2- Conexión con Redshift
 conn = psycopg2.connect(
     host=os.getenv("REDSHIFT_HOST"),
     port=int(os.getenv("REDSHIFT_PORT", "5439")),
@@ -19,7 +19,7 @@ conn = psycopg2.connect(
     connect_timeout=15,
 )
 
-# 3. Hacer un par de consultas simples para confirmar que funciona
+# 3- Consultas simples para verificar la conexión
 with conn.cursor() as cur:
     cur.execute("SELECT current_user, current_database();")
     usuario, base = cur.fetchone()

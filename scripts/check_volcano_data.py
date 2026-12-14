@@ -1,9 +1,9 @@
-"""Muestra un resumen de los datos cargados por el DAG en Redshift.
+"""Resumen de los datos cargados por el DAG en Redshift.
 
-  1. Por día: cuántas filas hay en cada capa (stg_ crudo, fact_ limpio,
-     mart_ resumen) y cuántos volcanes.
-  2. Del último día del data mart (mart_volcan_diario): los 10 volcanes con
-     mayor SO2 máximo. Así se "consume" el resultado del pipeline.
+  1- Por día: cantidad de filas en cada capa (stg_ crudo, fact_ validado y
+     mart_ resumen) y cantidad de volcanes.
+  2- Último día del data mart (mart_volcan_diario): los 10 volcanes con mayor
+     SO2 máximo. Muestra la forma de consumo del resultado del pipeline.
 """
 
 import os
@@ -12,10 +12,10 @@ import psycopg2
 from dotenv import load_dotenv
 from psycopg2 import sql
 
-# 1. Leer las variables del archivo .env
+# 1- Lectura de las variables del archivo .env
 load_dotenv()
 
-# 2. Abrir la conexión con Redshift
+# 2- Conexión con Redshift
 conn = psycopg2.connect(
     host=os.getenv("REDSHIFT_HOST"),
     port=int(os.getenv("REDSHIFT_PORT", "5439")),
@@ -25,15 +25,15 @@ conn = psycopg2.connect(
     connect_timeout=15,
 )
 
-# "schema"."tabla" bien escrito (el schema empieza con un número)
+# Nombres completos "schema"."tabla" (el nombre del schema comienza con un número)
 schema = os.getenv("REDSHIFT_SCHEMA")
 stg = sql.Identifier(schema, "stg_calidad_aire_horaria")
 hechos = sql.Identifier(schema, "fact_calidad_aire_horaria")
 mart = sql.Identifier(schema, "mart_volcan_diario")
 
-# 3a. Resumen por día de las 3 capas.
-# Se cuenta cada tabla por separado y se juntan por día (LEFT JOIN: si una capa
-# no tiene un día, aparece vacío).
+# 3a- Resumen por día de las tres capas.
+# Cada tabla se cuenta por separado y los resultados se unen por día. Con LEFT
+# JOIN, si una capa no tiene datos de un día, ese valor aparece vacío.
 por_dia = sql.SQL(
     """
     WITH f AS (
@@ -52,9 +52,9 @@ por_dia = sql.SQL(
     """
 ).format(hechos=hechos, stg=stg, mart=mart)
 
-# 3b. Último día del data mart: los 10 volcanes con más SO2.
-# El mart ya tiene el resumen diario por volcán (con nombre y país),
-# así que no hace falta calcular nada ni hacer JOIN.
+# 3b- Último día del data mart: los 10 volcanes con mayor SO2.
+# El mart ya contiene el resumen diario por volcán, con nombre y país, por lo
+# que no es necesario realizar cálculos ni JOIN.
 top_so2 = sql.SQL(
     """
     SELECT dia, nombre, pais, so2_max, hora_so2_max, polvo_max, aod_max
@@ -74,12 +74,11 @@ with conn.cursor() as cur:
 conn.close()
 
 
-# 4. Mostrar los resultados ("-" si la API no trajo el dato).
-# Las unidades van en el encabezado de cada columna:
-#   SO2 y polvo en µg/m³ (microgramos por metro cúbico);
-#   AOD no tiene unidad (es adimensional).
+# 4- Presentación de resultados ("-" indica que la API no informó el dato).
+# Las unidades figuran en el encabezado de cada columna: SO2 y polvo en µg/m³
+# (microgramos por metro cúbico); el AOD es adimensional.
 def formato(valor, ancho, decimales):
-    # ">" alinea a la derecha: así los decimales quedan uno debajo del otro
+    # ">" alinea a la derecha, de modo que los decimales quedan alineados
     return f"{'-':>{ancho}}" if valor is None else f"{valor:>{ancho}.{decimales}f}"
 
 
@@ -94,7 +93,7 @@ print(f"Total en fact_: {sum(d[3] for d in dias)} filas\n")
 
 if top:
     print(f"Top 10 de SO2 máximo del {top[0][0]} (data mart)")
-    # Encabezado en dos renglones: nombre de la columna y, abajo, su unidad
+    # Encabezado en dos renglones: nombre de la columna y unidad
     print(
         f"{'volcán':<24}{'país':<17}{'SO2 máx':>10}{'hora SO2 máx':>14}"
         f"{'polvo máx':>11}{'AOD máx':>14}"

@@ -1,52 +1,54 @@
 # =============================================================================
 # Airflow en Docker para el proyecto volcano-atmosphere-pipeline
 #
-# Versión simplificada para correr en una sola PC:
-#   - postgres ................. base de datos interna de Airflow (metadatos)
-#   - airflow-init ............. prepara la base de Airflow y termina
-#   - airflow-apiserver ........ interfaz web en http://localhost:8080
-#   - airflow-scheduler ........ decide cuándo corre cada tarea y la ejecuta
-#   - airflow-dag-processor .... lee los archivos de la carpeta dags/
-#   - catalogo-db .............. base PostgreSQL auxiliar con el catálogo de volcanes
+# Versión simplificada para su ejecución en una sola PC. Servicios:
+#   - postgres: base de datos interna de Airflow (metadatos)
+#   - airflow-init: inicializa la base de Airflow y finaliza
+#   - airflow-apiserver: interfaz web en http://localhost:8080
+#   - airflow-scheduler: planifica y ejecuta las tareas
+#   - airflow-dag-processor: lee los archivos de la carpeta dags/
+#   - catalogo-db: base PostgreSQL auxiliar con el catálogo de volcanes
 #
-# Las credenciales de Redshift se leen del archivo .env (nunca van al repo).
+# Las credenciales de Redshift se leen del archivo .env, que no se sube al
+# repositorio.
 # =============================================================================
 
 # Configuración común a todos los servicios de Airflow.
-# "&airflow-common" le pone un nombre a este bloque y "<<: *airflow-common"
-# lo copia en cada servicio, para no repetir lo mismo cuatro veces.
+# "&airflow-common" asigna un nombre a este bloque y "<<: *airflow-common" lo
+# reutiliza en cada servicio, para evitar repetir la misma configuración.
 x-airflow-common: &airflow-common
   image: apache/airflow:3.1.8-python3.12
   env_file:
     - .env                    # REDSHIFT_HOST, REDSHIFT_USER, etc.
   environment: &airflow-common-env
-    # LocalExecutor: las tareas corren dentro del contenedor del scheduler
+    # LocalExecutor: las tareas se ejecutan dentro del contenedor del scheduler
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
-    # Dónde guarda Airflow su propia información (el servicio postgres de abajo)
+    # Base donde Airflow almacena su información interna (servicio postgres)
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
-    # No cargar los DAGs de ejemplo que trae Airflow
+    # Se omiten los DAGs de ejemplo incluidos en Airflow
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-    # Los DAGs nuevos arrancan pausados (se activan a mano desde la web)
+    # Los DAGs nuevos se crean pausados y se activan manualmente desde la web
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
     # Dirección interna a la que se conectan las tareas para reportar su estado
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
     # Clave compartida entre los contenedores (sólo para uso local)
     AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-clave-local-solo-para-desarrollo}
-    # Sin usuario ni contraseña en la web: todos entran como administrador.
-    # Está bien para una PC propia; NO usar así en un servidor real.
+    # Acceso a la web sin usuario ni contraseña, con rol de administrador.
+    # Configuración válida sólo para uso local; no apta para un servidor productivo.
     AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
     AIRFLOW__CORE__FERNET_KEY: ""
-    # Hora local para mostrar en la web
+    # Zona horaria utilizada en la web
     AIRFLOW__CORE__DEFAULT_TIMEZONE: America/Argentina/Buenos_Aires
     # Conexión a la base auxiliar del catálogo de volcanes (servicio catalogo-db).
-    # Es una base local de prueba, por eso la contraseña puede estar acá.
+    # Al tratarse de una base local de prueba, la contraseña se incluye en este
+    # archivo.
     CATALOGO_HOST: catalogo-db
     CATALOGO_PORT: "5432"
     CATALOGO_DB: catalogo
     CATALOGO_USER: catalogo
     CATALOGO_PASSWORD: catalogo
   volumes:
-    # Carpetas de la PC que se "comparten" con los contenedores
+    # Carpetas de la PC montadas en los contenedores
     - ./dags:/opt/airflow/dags
     - ./logs:/opt/airflow/logs
     - ./plugins:/opt/airflow/plugins
@@ -74,8 +76,8 @@ services:
       start_period: 5s
     restart: always
 
-  # Base PostgreSQL auxiliar: guarda el catálogo de volcanes (tabla "volcanes").
-  # Desde la PC se puede consultar en localhost:5433 (usuario/clave: catalogo).
+  # Base PostgreSQL auxiliar: almacena el catálogo de volcanes (tabla "volcanes").
+  # Desde la PC se accede en localhost:5433 (usuario y contraseña: catalogo).
   catalogo-db:
     image: postgres:16
     environment:
@@ -95,7 +97,7 @@ services:
 
   airflow-init:
     <<: *airflow-common
-    # Crea/actualiza las tablas internas de Airflow y termina
+    # Crea o actualiza las tablas internas de Airflow y finaliza
     command: db migrate
     restart: "no"
 

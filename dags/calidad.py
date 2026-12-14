@@ -1,38 +1,41 @@
 """Checks de calidad de los datos horarios de Open-Meteo.
 
-Se ejecutan ANTES de cargar los datos en Redshift (tarea "validar" del DAG).
-Siguen las 4 dimensiones de calidad vistas en clase:
+Se ejecutan antes de la carga en Redshift (tarea "validar" del DAG) y siguen
+las cuatro dimensiones de calidad de datos vistas en la cursada:
 
-  - Completitud .. que no falte nada (24 horas por volcán, sin valores vacíos)
-  - Unicidad ..... que no haya filas repetidas (mismo volcán y misma hora)
-  - Validez ...... que los valores tengan sentido (hora del día pedido, sin negativos)
-  - Integridad ... que cada volcán de los datos exista en el catálogo
+  - Completitud: no faltan datos (24 horas por volcán, sin valores vacíos).
+  - Unicidad: no existen filas repetidas (mismo volcán y misma hora).
+  - Validez: los valores son coherentes (horas del día solicitado, sin
+    valores negativos).
+  - Integridad: cada volcán de los datos existe en el catálogo.
 
-Cada problema tiene una severidad:
-  - ERROR: la tarea falla y los datos NO se cargan
-  - AVISO: se muestra en el log, pero los datos se cargan igual
+Cada problema tiene asignada una severidad:
 
-Este archivo no usa bases de datos ni internet: por eso se puede probar con pytest
-(ver tests/test_calidad.py).
+  - ERROR: la tarea falla y los datos no se cargan.
+  - AVISO: se registra en el log y los datos se cargan igualmente.
+
+Este módulo no depende de bases de datos ni de conexión a internet, lo que
+permite probarlo con pytest (ver tests/test_calidad.py).
 """
 
 from collections import Counter
 
-# Cada fila tiene este orden: numero_volcan, hora, SO2, polvo, AOD
+# Orden de los campos en cada fila: numero_volcan, hora, SO2, polvo, AOD
 VARIABLES = ["sulphur_dioxide", "dust", "aerosol_optical_depth"]
 
 HORAS_POR_DIA = 24
 
-# Polvo por encima de este valor (µg/m³) se avisa como valor extremo.
-# Ej.: El Misti / Cerro Nicholson (desierto costero de Perú) llegó a 1049 el 09/12.
+# Umbral de polvo (µg/m³) a partir del cual se emite un aviso por valor extremo.
+# Ej.: El Misti / Cerro Nicholson (desierto costero de Perú) registró 1049 µg/m³
+# el 09/12/2026.
 UMBRAL_POLVO_ALTO = 1000
 
-# Cuántos ejemplos mostrar por problema (para no llenar el log)
+# Cantidad máxima de ejemplos por problema, para mantener el log legible
 MAX_EJEMPLOS = 5
 
 
 def ejemplos(lista):
-    """Devuelve los primeros ejemplos de una lista como texto."""
+    """Devuelve como texto los primeros elementos de una lista."""
     texto = ", ".join(str(x) for x in lista[:MAX_EJEMPLOS])
     if len(lista) > MAX_EJEMPLOS:
         texto += f" (y {len(lista) - MAX_EJEMPLOS} más)"
@@ -40,23 +43,24 @@ def ejemplos(lista):
 
 
 def validar_filas(filas, dia, numeros_catalogo):
-    """Revisa las filas de un día.
+    """Valida las filas de un día.
 
-    filas ............ lista de [numero_volcan, "AAAA-MM-DD HH:MM", so2, polvo, aod]
-    dia .............. día procesado, "AAAA-MM-DD"
-    numeros_catalogo . conjunto con los numero_volcan del catálogo
+    Parámetros:
+      filas: lista de [numero_volcan, "AAAA-MM-DD HH:MM", so2, polvo, aod]
+      dia: día procesado, en formato "AAAA-MM-DD"
+      numeros_catalogo: conjunto con los numero_volcan del catálogo
 
     Devuelve dos listas de textos: (errores, avisos).
     """
     errores = []
     avisos = []
 
-    # --- Completitud: tiene que haber datos ---------------------------------
+    # Completitud: existencia de datos
     if not filas:
         errores.append(f"Completitud: no llegó ninguna fila para el día {dia}")
         return errores, avisos
 
-    # --- Unicidad: un solo registro por volcán y hora -----------------------
+    # Unicidad: un único registro por volcán y hora
     claves = Counter((fila[0], fila[1]) for fila in filas)
     repetidas = [clave for clave, veces in claves.items() if veces > 1]
     if repetidas:
@@ -65,7 +69,7 @@ def validar_filas(filas, dia, numeros_catalogo):
             + ejemplos(repetidas)
         )
 
-    # --- Integridad: cada volcán tiene que estar en el catálogo -------------
+    # Integridad: cada volcán debe figurar en el catálogo
     desconocidos = sorted({fila[0] for fila in filas} - set(numeros_catalogo))
     if desconocidos:
         errores.append(
@@ -73,7 +77,7 @@ def validar_filas(filas, dia, numeros_catalogo):
             + ejemplos(desconocidos)
         )
 
-    # --- Completitud: 24 horas por cada volcán del catálogo -----------------
+    # Completitud: 24 horas por cada volcán del catálogo
     horas_por_volcan = Counter(fila[0] for fila in filas)
     incompletos = sorted(
         (numero, horas_por_volcan.get(numero, 0))
@@ -86,7 +90,7 @@ def validar_filas(filas, dia, numeros_catalogo):
             "(volcán, horas): " + ejemplos(incompletos)
         )
 
-    # --- Validez: todas las horas son del día pedido ------------------------
+    # Validez: todas las horas corresponden al día solicitado
     otro_dia = [fila[1] for fila in filas if not str(fila[1]).startswith(dia)]
     if otro_dia:
         errores.append(
@@ -94,11 +98,11 @@ def validar_filas(filas, dia, numeros_catalogo):
             + ejemplos(otro_dia)
         )
 
-    # --- Revisión de cada variable ------------------------------------------
+    # Revisión de cada variable
     for posicion, variable in enumerate(VARIABLES, start=2):
         valores = [(fila[0], fila[posicion]) for fila in filas]
 
-        # Completitud: valores vacíos (aviso: puede pasar en el modelo)
+        # Completitud: valores vacíos (aviso, ya que pueden ocurrir en el modelo)
         vacios = [numero for numero, valor in valores if valor is None]
         if vacios:
             avisos.append(
@@ -106,7 +110,7 @@ def validar_filas(filas, dia, numeros_catalogo):
                 "(volcanes): " + ejemplos(sorted(set(vacios)))
             )
 
-        # Validez: no puede haber concentraciones negativas
+        # Validez: no se admiten concentraciones negativas
         negativos = [(n, v) for n, v in valores if v is not None and v < 0]
         if negativos:
             errores.append(
@@ -114,7 +118,8 @@ def validar_filas(filas, dia, numeros_catalogo):
                 "(volcán, valor): " + ejemplos(negativos)
             )
 
-    # Validez: polvo extremo (aviso: puede ser real, pero conviene mirarlo)
+    # Validez: polvo extremo (aviso, ya que puede ser un valor real que requiere
+    # revisión)
     polvo_alto = sorted(
         {(fila[0], fila[3]) for fila in filas
          if fila[3] is not None and fila[3] > UMBRAL_POLVO_ALTO},

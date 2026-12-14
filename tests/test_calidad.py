@@ -1,10 +1,11 @@
 """Tests de los checks de calidad (dags/calidad.py).
 
-Se corren desde la carpeta del repo con:
+Se ejecutan desde la carpeta del repositorio con:
     python -m pytest
 
-Cada test arma datos de ejemplo (sin internet ni bases de datos), les mete
-un problema a propósito y comprueba que el check lo detecta.
+Cada test genera datos de ejemplo (sin conexión a internet ni a bases de
+datos), introduce un problema de forma intencional y verifica que el check lo
+detecte.
 """
 
 from calidad import validar_filas
@@ -14,7 +15,7 @@ CATALOGO = {1001, 1002}   # dos volcanes de ejemplo
 
 
 def filas_correctas():
-    """24 horas para cada volcán del catálogo, con valores normales."""
+    """Genera 24 horas por cada volcán del catálogo, con valores dentro del rango esperado."""
     filas = []
     for numero in sorted(CATALOGO):
         for hora in range(24):
@@ -35,21 +36,21 @@ def test_sin_filas_es_error():
 
 def test_falta_una_hora_es_error():
     filas = filas_correctas()
-    filas.pop()                      # sacamos la última hora
+    filas.pop()                      # se elimina la última hora
     errores, _ = validar_filas(filas, DIA, CATALOGO)
     assert any("Completitud" in e for e in errores)
 
 
 def test_fila_repetida_es_error():
     filas = filas_correctas()
-    filas.append(list(filas[0]))     # repetimos la primera fila
+    filas.append(list(filas[0]))     # se duplica la primera fila
     errores, _ = validar_filas(filas, DIA, CATALOGO)
     assert any("Unicidad" in e for e in errores)
 
 
 def test_volcan_fuera_del_catalogo_es_error():
     filas = filas_correctas()
-    filas[0][0] = 9999               # número de volcán que no existe
+    filas[0][0] = 9999               # número de volcán inexistente
     errores, _ = validar_filas(filas, DIA, CATALOGO)
     assert any("Integridad" in e for e in errores)
 
@@ -78,7 +79,7 @@ def test_valor_vacio_es_aviso_y_no_error():
 
 def test_polvo_extremo_es_aviso_y_no_error():
     filas = filas_correctas()
-    filas[0][3] = 1049.0             # como El Misti el 09/12
+    filas[0][3] = 1049.0             # valor registrado en El Misti el 09/12/2026
     errores, avisos = validar_filas(filas, DIA, CATALOGO)
     assert errores == []
     assert any("polvo" in a for a in avisos)
