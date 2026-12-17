@@ -353,8 +353,15 @@ ingesta (en otra etapa esto puede cambiar).
 *Figura 2: SO2 máximo diario de Ubinas y Sabancaya según el modelo CAMS (Open-Meteo), a partir del
 data mart `mart_volcan_diario`, con datos del 30/11 al 15/12/2026.*
 
-Al 15/12/2026, la base contiene los días del 30/11 al 14/12: 143 volcanes y 3432 filas por día en cada
-capa, con un total de 51.480 filas en `fact_`.
+Luego de la ejecución del 17/12, que procesó el 16/12, el script generó un nuevo gráfico sin modificar el
+anterior, lo que permite comparar el crecimiento de la ingesta:
+
+![SO2 máximo diario de Ubinas y Sabancaya, del 30/11 al 16/12](img/so2_diario_al_2026-12-16.png)
+
+*Figura 3: SO2 máximo diario de Ubinas y Sabancaya, con datos del 30/11 al 16/12/2026.*
+
+Al 17/12/2026, la base contiene los días del 30/11 al 16/12: 143 volcanes y 3432 filas por día en
+`stg_` y en `fact_`, y 143 filas por día en `mart_`, con un total de 58.344 filas en `fact_`.
 
 ## 11- Decisiones
 

@@ -19,7 +19,7 @@ cargo del Servicio Meteorológico Nacional (SMN).
 La explicación detallada del proyecto, incluido el apartado de decisiones, se encuentra en
 [docs/documentacion.md](docs/documentacion.md).
 
-Video de demostración: _(link a agregar)_
+Video de demostración: [ver en Google Drive](https://drive.google.com/file/d/1aElH_Cgv-rW5QqVL3cww3PgPDd_jd1Jg/view?usp=sharing)
 
 ## Arquitectura
 
@@ -204,6 +204,10 @@ El data mart `mart_volcan_diario` se consulta con dos scripts:
   gráfico nuevo y se conservan los anteriores (decisión para esta entrega, esto puede cambiar a futuro).
 
 ![SO2 máximo diario de Ubinas y Sabancaya, del 30/11 al 15/12](docs/img/so2_diario_al_2026-12-15.png)
+
+Al día siguiente, con la nueva ejecución del DAG, el script genera un gráfico nuevo que incluye el 16/12:
+
+![SO2 máximo diario de Ubinas y Sabancaya, del 30/11 al 16/12](docs/img/so2_diario_al_2026-12-16.png)
 
 ## Componentes adicionales implementados
 
