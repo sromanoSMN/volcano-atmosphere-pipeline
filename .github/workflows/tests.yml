@@ -1,0 +1,26 @@
+# Integración continua: ejecuta los tests con pytest en cada Pull Request y en
+# cada push a main. Los tests no necesitan Docker, Redshift ni internet.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar pytest
+        run: pip install pytest
+
+      - name: Ejecutar los tests
+        run: python -m pytest -v

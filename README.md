@@ -4,9 +4,7 @@ Pipeline diario de datos atmosféricos del modelo CAMS sobre volcanes (Open-Mete
 
 ## Descripción
 
-Diplomatura Cloud Engineering (ITBA) - Certificación Profesional en  Data Engineering Applications.
-
-El presente proyecto constituye el Trabajo Práctico integrador de la diplomatura. Se trata de un pipeline que obtiene cada día, para los **143 volcanes vigilados
+El presente proyecto es un pipeline que obtiene cada día, para los **143 volcanes vigilados
 por el Centro de Avisos de Cenizas Volcánicas de Buenos Aires (VAAC Buenos Aires - Volcanic Ash
 Advisory Center)**, datos horarios de dióxido de azufre (SO2), polvo en suspensión y espesor óptico
 de aerosoles (AOD) del modelo CAMS (Copernicus Atmosphere Monitoring Service | Servicio de Monitoreo Atmosférico de Copernicus), publicados por
@@ -21,6 +19,8 @@ cargo del Servicio Meteorológico Nacional (SMN).
 La explicación detallada del proyecto, incluido el apartado de decisiones, se encuentra en
 [docs/documentacion.md](docs/documentacion.md).
 
+Video de demostración: _(link a agregar)_
+
 ## Arquitectura
 
 ```mermaid
@@ -28,7 +28,8 @@ flowchart LR
     CSV["Catálogo de volcanes (CSV)"] -- "upsert" --> PG[("PostgreSQL auxiliar (catalogo-db)")]
     PG -- "catálogo (143 volcanes), diario" --> AF["Airflow 3 en Docker Compose"]
     API["Open-Meteo Air Quality API (CAMS)"] -- "datos horarios, diario" --> AF
-    AF -- "carga del dato crudo" --> STG
+    AF -- "dato crudo del día" --> PQ["Staging: archivo Parquet (data/staging/)"]
+    PQ -- "carga del dato crudo" --> STG
     subgraph RS["Amazon Redshift"]
         STG["stg_ (bronze): dato crudo"] -- "SQL, tras los checks" --> CORE["dim_ y fact_ (silver): dato validado"]
         CORE -- "SQL" --> MART["mart_ (gold): resumen diario por volcán"]
@@ -40,6 +41,8 @@ flowchart LR
 - **Docker Compose** levanta Airflow 3 (LocalExecutor) y la base PostgreSQL auxiliar con el catálogo
   de volcanes.
 - **Airflow** ejecuta el DAG `volcano_air_quality` una vez por día y procesa el día anterior.
+- **Staging en Parquet**: el dato crudo de cada día se guarda primero en un archivo Parquet
+  (`data/staging/calidad_aire_<día>.parquet`) y desde ese archivo se carga en Redshift.
 - **Redshift** almacena los datos en tres capas, siguiendo un enfoque ELT (Extract | Extraer, Load |Cargar, Transform | Transformar):
   el dato crudo se carga primero y luego se transforma con SQL dentro de Redshift.
 
@@ -64,18 +67,22 @@ equivale a la arquitectura medallón (bronze, silver y gold).
 
 4- `cargar_dim_volcan`: copia el catálogo a `dim_volcan`.
 
-5- `extraer`: solicita a Open-Meteo los datos horarios del día anterior, en grupos de 50 volcanes.
+5- `extraer`: solicita a Open-Meteo los datos horarios de la ventana de la ejecución (el día que
+termina en `data_interval_end`), en grupos de 50 volcanes. Es una extracción incremental: cada
+ejecución pide sólo su día.
 
-6- `cargar_stg`: guarda los datos crudos en `stg_`.
+6- `guardar_parquet`: guarda los datos crudos del día en un archivo Parquet (staging).
 
-7- `validar`: aplica los checks de calidad. Ante un error, la tarea falla y no se continúa con la carga.
+7- `cargar_stg`: lee el archivo Parquet y carga los datos crudos en `stg_`.
 
-8- `cargar_hechos`: transforma con SQL los datos de `stg_` a `fact_`.
+8- `validar`: aplica los checks de calidad. Ante un error, la tarea falla y no se continúa con la carga.
 
-9- `cargar_mart`: calcula con SQL el resumen diario por volcán.
+9- `cargar_hechos`: transforma con SQL los datos de `stg_` a `fact_`.
 
-Cada carga elimina primero los datos del día y luego los vuelve a insertar, de modo que volver a
-ejecutar un día no genera filas duplicadas (carga idempotente). Con `catchup=True` y
+10- `cargar_mart`: calcula con SQL el resumen diario por volcán.
+
+Cada carga elimina primero los datos del día y luego los vuelve a insertar, y el archivo Parquet del
+día se sobrescribe, de modo que volver a ejecutar un día no genera filas duplicadas (carga idempotente). Con `catchup=True` y
 `max_active_runs=1`, Airflow completa automáticamente, de a un día por vez, los días en que la PC
 estuvo apagada o desconectada (en redes que bloquean el puerto 5439, la corrida falla).
 
@@ -105,11 +112,21 @@ Consulta de los resultados y ejecución de los tests (desde el entorno virtual d
 pip install -r requirements.txt
 python scripts/check_volcano_data.py   # filas por día en cada capa y top 10 de SO2 del último día
 python scripts/grafico_so2.py          # gráfico del SO2 máximo diario comparando dos volcanes, definición que con el tiempo puede cambiar (docs/img/so2_diario_al_<día>.png)
-python -m pytest -v                    # tests de los checks de calidad
+python -m pytest -v                    # tests de las transformaciones y de los checks de calidad
 ```
 
 > Redshift utiliza el puerto 5439, que puede estar bloqueado en algunas redes institucionales. En ese
 > caso, la ejecución debe realizarse desde otra red.
+
+## Tests e integración continua
+
+- `tests/test_transformaciones.py`: 5 tests de las transformaciones de la respuesta de Open-Meteo
+  (conversión a filas por volcán y hora, día que procesa cada ejecución).
+- `tests/test_calidad.py`: 9 tests de los checks de calidad.
+
+Los tests no necesitan Docker, Redshift ni internet. GitHub Actions
+(`.github/workflows/tests.yml`) los ejecuta en cada Pull Request y en cada push a `main`. Los
+cambios se incorporan a `main` mediante Pull Requests con los tests en verde.
 
 ## Estructura del repositorio
 
@@ -117,10 +134,12 @@ python -m pytest -v                    # tests de los checks de calidad
 dags/
   volcano_air_quality_dag.py       DAG: catálogo + Open-Meteo + capas en Redshift
   calidad.py                       checks de calidad de los datos
+  transformaciones.py              transformaciones de la respuesta de Open-Meteo (testeables)
 data/
   volcanes_vaac_buenos_aires.csv   catálogo de volcanes (VAAC Buenos Aires - SMN)
+  staging/                         archivos Parquet con el dato crudo de cada día (no se suben al repositorio)
 docs/
-  documentacion.md                 documentación detallada y decisiones tomadas para esta presentación
+  documentacion.md                 documentación detallada y decisiones tomadas
   img/                             imágenes de la documentación (mapa de los VAAC y gráfico de SO2)
 scripts/
   check_redshift.py                prueba de conexión a Redshift
@@ -128,6 +147,8 @@ scripts/
   grafico_so2.py                   gráfico del SO2 máximo diario de dos volcanes (muestra el consumo del data mart)
 tests/
   test_calidad.py                  tests de los checks de calidad (pytest)
+  test_transformaciones.py         tests de las transformaciones (pytest)
+.github/workflows/tests.yml        integración continua: ejecuta los tests en GitHub Actions
 plugins/                           (vacío)
 docker-compose.yaml                servicios de Airflow + base PostgreSQL auxiliar (catalogo-db)
 requirements.txt                   dependencias de Python para los scripts y los tests

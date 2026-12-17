@@ -1,7 +1,7 @@
 """Checks de calidad de los datos horarios de Open-Meteo.
 
 Se ejecutan antes de la carga en Redshift (tarea "validar" del DAG) y siguen
-las cuatro dimensiones de calidad de datos vistas en la cursada:
+cuatro dimensiones habituales de calidad de datos:
 
   - Completitud: no faltan datos (24 horas por volcán, sin valores vacíos).
   - Unicidad: no existen filas repetidas (mismo volcán y misma hora).
