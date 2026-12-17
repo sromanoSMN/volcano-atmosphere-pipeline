@@ -4,9 +4,10 @@ Integra el catálogo de volcanes (base PostgreSQL auxiliar) con los datos del
 modelo CAMS (Copernicus Atmosphere Monitoring Service) que publica Open-Meteo,
 y los almacena en Redshift.
 
-El proyecto sigue un enfoque ELT: el dato crudo se carga primero y luego se
-transforma con SQL dentro de Redshift. Las capas se identifican por el prefijo
-de cada tabla:
+El proyecto sigue un enfoque ELT: el dato crudo se guarda primero en un
+archivo Parquet (staging), se carga en Redshift y luego se transforma con SQL
+dentro de Redshift. Las capas de Redshift se identifican por el prefijo de
+cada tabla:
 
   - stg_: datos crudos, tal como los entrega Open-Meteo
     (stg_calidad_aire_horaria).
@@ -23,19 +24,23 @@ Tareas, en el orden en que se ejecutan cada día:
   2- leer_catalogo: obtiene de esa base los volcanes a procesar.
   3- crear_tablas: crea en Redshift las tablas de las tres capas, si no existen.
   4- cargar_dim_volcan: copia el catálogo completo a dim_volcan.
-  5- extraer: solicita a Open-Meteo los datos horarios del día anterior para
-     todos los volcanes, por grupos.
-  6- cargar_stg: guarda los datos crudos, sin modificaciones, en stg_.
-  7- validar: aplica los checks de calidad (ver dags/calidad.py). Ante un
+  5- extraer: solicita a Open-Meteo los datos horarios de la ventana de la
+     ejecución (el día que termina en data_interval_end) para todos los
+     volcanes, por grupos.
+  6- guardar_parquet: guarda los datos crudos del día en un archivo Parquet
+     (data/staging/), que funciona como área de staging.
+  7- cargar_stg: lee el archivo Parquet y carga los datos crudos, sin
+     modificaciones, en stg_.
+  8- validar: aplica los checks de calidad (ver dags/calidad.py). Ante un
      error, la tarea falla y no se continúa con la carga.
-  8- cargar_hechos: transforma con SQL el día de stg_ a fact_ (conversión de
+  9- cargar_hechos: transforma con SQL el día de stg_ a fact_ (conversión de
      la hora de texto a fecha y hora).
-  9- cargar_mart: calcula con SQL el resumen diario por volcán en
-     mart_volcan_diario.
+  10- cargar_mart: calcula con SQL el resumen diario por volcán en
+      mart_volcan_diario.
 
-Cada carga elimina primero los datos del día y luego los vuelve a insertar. De
-este modo, volver a ejecutar un día no genera filas duplicadas (carga
-idempotente).
+Cada carga elimina primero los datos del día y luego los vuelve a insertar, y
+el archivo Parquet del día se sobrescribe. De este modo, volver a ejecutar un
+día no genera filas duplicadas (carga idempotente).
 
 Los datos provienen de un modelo de calidad del aire y no constituyen
 mediciones de ceniza volcánica.
@@ -53,6 +58,7 @@ from psycopg2.extras import execute_values
 from airflow.exceptions import AirflowFailException
 from airflow.sdk import dag, get_current_context, task
 from calidad import validar_filas
+from transformaciones import dia_a_procesar, respuesta_a_filas
 
 # ---------------------------------------------------------------------------
 # Configuración
@@ -68,6 +74,11 @@ ARCHIVO_CATALOGO = "/opt/airflow/data/volcanes_vaac_buenos_aires.csv"
 VARIABLES = ["sulphur_dioxide", "dust", "aerosol_optical_depth"]
 
 URL_AIR_QUALITY = "https://air-quality-api.open-meteo.com/v1/air-quality"
+
+# Área de staging: un archivo Parquet por día con los datos crudos. La carpeta
+# data/ del repositorio se monta en los contenedores como /opt/airflow/data.
+CARPETA_STAGING = "/opt/airflow/data/staging"
+COLUMNAS_CRUDAS = ["numero_volcan", "fecha_hora_utc"] + VARIABLES
 
 # Cantidad de volcanes por consulta a Open-Meteo. La API admite varias
 # coordenadas separadas por coma, lo que reduce la cantidad de llamadas.
@@ -309,10 +320,12 @@ def volcano_air_quality():
 
     @task
     def extraer(volcanes):
-        # Día a procesar: el anterior a la fecha lógica de la ejecución.
+        # Extracción incremental: cada ejecución pide sólo su ventana, el día
+        # completo que termina en data_interval_end (ver dags/transformaciones.py).
         contexto = get_current_context()
-        fecha_ejecucion = contexto.get("logical_date") or datetime.now()
-        dia = (fecha_ejecucion - timedelta(days=1)).strftime("%Y-%m-%d")
+        # En una ejecución manual sin fecha se toma el momento actual.
+        fin_intervalo = contexto.get("data_interval_end") or datetime.now()
+        dia = dia_a_procesar(fin_intervalo)
         print(f"Procesando el día {dia} para {len(volcanes)} volcanes")
 
         filas = []
@@ -331,32 +344,39 @@ def volcano_air_quality():
             respuesta.raise_for_status()      # ante un error de la API, la tarea falla
             resultado = respuesta.json()
 
-            # Con varias coordenadas, la API devuelve una lista con una respuesta por
-            # volcán, en el mismo orden de la consulta. Con una sola coordenada, devuelve
-            # un único objeto.
-            if isinstance(resultado, dict):
-                resultado = [resultado]
-
-            for volcan, datos_volcan in zip(grupo, resultado):
-                horario = datos_volcan["hourly"]
-                # La respuesta contiene listas paralelas: una de horas y una por variable.
-                # La hora se guarda sin modificaciones, por tratarse de un dato crudo.
-                for i, hora in enumerate(horario["time"]):
-                    filas.append(
-                        [volcan["numero_volcan"], hora]
-                        + [horario[variable][i] for variable in VARIABLES]
-                    )
+            # Una fila por volcán y hora; la hora se conserva como texto (dato crudo)
+            filas += respuesta_a_filas(grupo, resultado, VARIABLES)
             print(f"Volcanes {inicio + 1} a {inicio + len(grupo)}: OK")
 
         print(f"Total: {len(filas)} filas")
         return {"dia": dia, "filas": filas}
 
     @task
-    def cargar_stg(datos):
-        # Capa cruda: se almacenan todos los datos recibidos, sin validación ni
-        # transformación.
+    def guardar_parquet(datos):
+        # Staging: los datos crudos del día se guardan en un archivo Parquet. Si el
+        # día se vuelve a ejecutar, el archivo se sobrescribe (idempotente).
+        import pandas as pd
+
         dia = datos["dia"]
-        filas = [[dia] + fila for fila in datos["filas"]]
+        os.makedirs(CARPETA_STAGING, exist_ok=True)
+        archivo = os.path.join(CARPETA_STAGING, f"calidad_aire_{dia}.parquet")
+
+        tabla = pd.DataFrame(datos["filas"], columns=COLUMNAS_CRUDAS)
+        tabla.to_parquet(archivo, index=False)
+        print(f"Staging: {len(tabla)} filas guardadas en {archivo}")
+        return {"dia": dia, "archivo": archivo}
+
+    @task
+    def cargar_stg(staging):
+        # Capa cruda: los datos del archivo Parquet se cargan en stg_, sin validación
+        # ni transformación.
+        import pandas as pd
+
+        dia = staging["dia"]
+        tabla = pd.read_parquet(staging["archivo"])
+        # Los valores vacíos (NaN en pandas) se cargan como NULL
+        tabla = tabla.astype(object).where(tabla.notna(), None)
+        filas = [[dia] + fila for fila in tabla.values.tolist()]
 
         borrar = sql.SQL("DELETE FROM {tabla} WHERE dia = %s;").format(
             tabla=tabla_redshift(TABLA_STG)
@@ -490,7 +510,8 @@ def volcano_air_quality():
     tablas_listas >> dimension
 
     datos = extraer(volcanes)
-    stg = cargar_stg(datos)
+    staging = guardar_parquet(datos)
+    stg = cargar_stg(staging)
     tablas_listas >> stg
 
     dia_validado = validar(datos, volcanes)

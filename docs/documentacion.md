@@ -1,6 +1,6 @@
 # Documentación detallada: volcano-atmosphere-pipeline
 
-Trabajo Práctico integrador de la Diplomatura Cloud Engineering (ITBA) - Certificación Profesional en Data Engineering Applications, diciembre de 2026.
+Diciembre de 2026.
 
 El resumen del proyecto y las instrucciones de ejecución se encuentran en el [README](../README.md).
 En este documento se desarrolla el contexto, la arquitectura, el modelo de datos y las decisiones tomadas para su realización.
@@ -43,8 +43,8 @@ cada uno de los 143 volcanes vigilados por el Centro de Avisos de Cenizas Volcá
 (VAAC Buenos Aires - Volcanic Ash Advisory Center). Las variables estudiadas son el dióxido de azufre
 (SO2), el polvo en suspensión y el espesor óptico de aerosoles (AOD).
 
-Los datos se orquestan con Apache Airflow, ejecutado en Docker Compose, y se almacenan en Amazon
-Redshift siguiendo un enfoque ELT (Extract, Load, Transform), organizados en capas y en un esquema
+Los datos se orquestan con Apache Airflow, ejecutado en Docker Compose. El dato crudo de cada día se
+guarda primero en un archivo Parquet (staging) y luego se almacena en Amazon Redshift siguiendo un enfoque ELT (Extract, Load, Transform), organizados en capas y en un esquema
 estrella. Como resultado se obtiene un resumen diario por volcán (data mart), preparado para su
 consulta.
 
@@ -67,7 +67,7 @@ VAAC Buenos Aires con estas variables atmosféricas. Las herramientas existentes
 ofrecen imágenes, mapas o alertas por evento, pero no una serie diaria tabular por volcán. Por lo
 tanto, se plantea un pipeline que genera esa información de forma automática.
 
-A su vez, el proyecto no se concibe sólo como un trabajo de la cursada, sino como una propuesta de
+A su vez, el proyecto se plantea como una propuesta de
 mejora continua para el VAAC Buenos Aires. Cabe destacar que aún se encuentra en curso el relevamiento
 de las necesidades concretas del organismo (ver apartado 13).
 
@@ -141,7 +141,8 @@ flowchart LR
     CSV["Catálogo de volcanes (CSV)"] -- "upsert" --> PG[("PostgreSQL auxiliar (catalogo-db)")]
     PG -- "catálogo (143 volcanes), diario" --> AF["Airflow 3 en Docker Compose"]
     API["Open-Meteo Air Quality API (CAMS)"] -- "datos horarios, diario" --> AF
-    AF -- "carga del dato crudo" --> STG
+    AF -- "dato crudo del día" --> PQ["Staging: archivo Parquet (data/staging/)"]
+    PQ -- "carga del dato crudo" --> STG
     subgraph RS["Amazon Redshift"]
         STG["stg_ (bronze): dato crudo"] -- "SQL, tras los checks" --> CORE["dim_ y fact_ (silver): dato validado"]
         CORE -- "SQL" --> MART["mart_ (gold): resumen diario por volcán"]
@@ -161,8 +162,8 @@ El archivo `docker-compose.yaml` define los siguientes servicios:
 | `airflow-dag-processor` | Lee los archivos de la carpeta `dags/` |
 | `catalogo-db` | Base PostgreSQL auxiliar con el catálogo de volcanes (puerto 5433 en la PC) |
 
-Se utiliza la imagen `apache/airflow:3.1.8-python3.12`, de la misma generación (Airflow 3) vista en la
-cursada. Las credenciales de Redshift se leen del archivo `.env`, que no se sube al repositorio.
+Se utiliza la imagen `apache/airflow:3.1.8-python3.12`, de la generación actual
+de Airflow (Airflow 3). Las credenciales de Redshift se leen del archivo `.env`, que no se sube al repositorio.
 
 Los contenedores pueden eliminarse y volver a crearse sin pérdida de información, ya que los datos de
 Airflow y del catálogo se guardan en volúmenes persistentes. Por ese motivo, el entorno se apaga con
@@ -170,8 +171,10 @@ Airflow y del catálogo se guardan en volúmenes persistentes. Por ese motivo, e
 
 ## 7- Pipeline: el DAG tarea por tarea
 
-El DAG `volcano_air_quality` se ejecuta una vez por día a las 00 HOA (03 UTC) (`@daily`) y procesa el día anterior a la fecha
-lógica de la ejecución. Las tareas son las siguientes:
+El DAG `volcano_air_quality` se ejecuta una vez por día a las 00 HOA (03 UTC) (`@daily`) y procesa el día anterior. La
+extracción es incremental: cada ejecución pide sólo su ventana de datos, el día completo que termina
+en `data_interval_end` (ej. la ejecución de las 00 HOA del 17/12 procesa el 16/12). Las tareas son
+las siguientes:
 
 | Orden | Tarea | Descripción |
 |---|---|---|
@@ -179,11 +182,12 @@ lógica de la ejecución. Las tareas son las siguientes:
 | 2 | `leer_catalogo` | Obtiene de la base auxiliar los volcanes a procesar |
 | 3 | `crear_tablas` | Crea en Redshift las tablas de las tres capas, si no existen |
 | 4 | `cargar_dim_volcan` | Copia el catálogo completo a `dim_volcan` |
-| 5 | `extraer` | Solicita a Open-Meteo los datos horarios del día, en grupos de 50 volcanes |
-| 6 | `cargar_stg` | Guarda los datos crudos, sin modificaciones, en `stg_calidad_aire_horaria` |
-| 7 | `validar` | Aplica los checks de calidad (apartado 9). Ante un error, la tarea falla y no se continúa con la carga |
-| 8 | `cargar_hechos` | Transforma con SQL los datos del día de `stg_` a `fact_` (conversión de la hora de texto a fecha y hora) |
-| 9 | `cargar_mart` | Calcula con SQL el resumen diario por volcán en `mart_volcan_diario` |
+| 5 | `extraer` | Solicita a Open-Meteo los datos horarios del día, en grupos de 50 volcanes, y convierte la respuesta en filas (una por volcán y hora) con las funciones de `dags/transformaciones.py` |
+| 6 | `guardar_parquet` | Guarda los datos crudos del día en `data/staging/calidad_aire_<día>.parquet` (staging) |
+| 7 | `cargar_stg` | Lee el archivo Parquet y carga los datos crudos, sin modificaciones, en `stg_calidad_aire_horaria` |
+| 8 | `validar` | Aplica los checks de calidad (apartado 9). Ante un error, la tarea falla y no se continúa con la carga |
+| 9 | `cargar_hechos` | Transforma con SQL los datos del día de `stg_` a `fact_` (conversión de la hora de texto a fecha y hora) |
+| 10 | `cargar_mart` | Calcula con SQL el resumen diario por volcán en `mart_volcan_diario` |
 
 **Configuración del DAG**
 
@@ -196,7 +200,8 @@ lógica de la ejecución. Las tareas son las siguientes:
 **Carga idempotente**
 
 Cada carga elimina primero los datos del día y luego los vuelve a insertar, dentro de una misma
-transacción. De este modo, volver a ejecutar un día no genera filas duplicadas.
+transacción, y el archivo Parquet del día se sobrescribe. De este modo, volver a ejecutar un día no
+genera filas duplicadas.
 
 **Ingesta incremental y backfill**
 
@@ -216,9 +221,13 @@ Requests), dado que cuenta cada coordenada como una consulta.
 
 **8.1- Capas**
 
-Las capas se distinguen por el prefijo de cada tabla, dentro de un único schema de Redshift (criterio
-recomendado por los docentes). La organización sigue la convención vista en la cursada (staging, core y
-marts) y equivale a la arquitectura medallón (bronze, silver y gold).
+Antes de Redshift, el dato crudo de cada día se guarda en un archivo Parquet (`data/staging/`), que
+funciona como área de staging: es un formato columnar, comprimido y tipado, y permite volver a cargar
+un día sin consultar nuevamente la API.
+
+Dentro de Redshift, las capas se distinguen por el prefijo de cada tabla, en un único schema. La
+organización sigue la convención habitual de un data warehouse (staging, core y marts) y equivale a
+la arquitectura medallón (bronze, silver y gold).
 
 | Capa | Medallón | Tabla | Contenido |
 |---|---|---|---|
@@ -290,7 +299,7 @@ misma dimensión.
 ## 9- Calidad de datos
 
 Los checks se encuentran en `dags/calidad.py` y se aplican en la tarea `validar`, antes de la carga en
-`fact_`. Siguen las cuatro dimensiones de calidad de datos vistas en la cursada:
+`fact_`. Siguen las cuatro dimensiones de calidad de datos habituales:
 
 | Dimensión | Check | Severidad |
 |---|---|---|
@@ -311,6 +320,15 @@ pueden ser reales. Tal es el caso del polvo extremo registrado en El Misti y Cer
 
 El módulo no depende de bases de datos ni de conexión a internet, lo que permite probarlo con 9 tests
 automáticos (`tests/test_calidad.py`), que se ejecutan con `python -m pytest -v`.
+
+**Tests de las transformaciones e integración continua**
+
+Las transformaciones de la respuesta de Open-Meteo (conversión a filas por volcán y hora, y cálculo
+del día que procesa cada ejecución) se encuentran en `dags/transformaciones.py` y cuentan con 5 tests
+(`tests/test_transformaciones.py`). En total, el proyecto tiene 14 tests.
+
+GitHub Actions (`.github/workflows/tests.yml`) ejecuta todos los tests en cada Pull Request y en cada
+push a `main`. Los cambios se incorporan a `main` mediante Pull Requests con los tests en verde.
 
 ## 10- Consumo de los datos
 
@@ -365,7 +383,22 @@ Para cada decisión se indica la opción elegida (en el título), las alternativ
 **Enfoque ELT en capas, con prefijos en un único schema**
 
 - Alternativas descartadas: ETL (transformar antes de cargar); un schema por capa.
-- Por qué se eligió esta opción: se conserva el dato crudo, lo que permite reprocesar si cambian los criterios o las transformaciones sin volver a consultar la API, y la transformación se realiza con SQL en Redshift, que escala con el volumen. Los prefijos se tomaron de las clases. El data mart se denominó `mart_volcan_diario`.
+- Por qué se eligió esta opción: se conserva el dato crudo, lo que permite reprocesar si cambian los criterios o las transformaciones sin volver a consultar la API, y la transformación se realiza con SQL en Redshift, que escala con el volumen. Los prefijos siguen la convención habitual de un data warehouse. El data mart se denominó `mart_volcan_diario`.
+
+**Staging en archivos Parquet antes de Redshift**
+
+- Alternativa descartada: cargar la respuesta de la API directamente en Redshift.
+- Por qué se eligió esta opción: el archivo Parquet conserva el dato crudo de cada día fuera del warehouse, en un formato columnar, comprimido y con tipos de datos, y permite volver a cargar un día sin consultar nuevamente la API. Se guarda en una carpeta local montada en los contenedores; en un entorno productivo podría ubicarse en S3.
+
+**Extracción incremental con `data_interval_end`**
+
+- Alternativa descartada: calcular el día a partir de la fecha actual.
+- Por qué se eligió esta opción: cada ejecución procesa sólo su ventana de datos, definida por Airflow, por lo que el backfill y el catchup procesan siempre el día correcto, aunque se ejecuten días después. El cálculo del día se ubica en una función aparte (`dags/transformaciones.py`) para poder probarlo con pytest.
+
+**Tests e integración continua con GitHub Actions**
+
+- Alternativa descartada: ejecutar los tests sólo en la PC.
+- Por qué se eligió esta opción: en cada Pull Request, GitHub Actions ejecuta automáticamente los tests, y los cambios se incorporan a `main` sólo con los tests en verde. Los tests no necesitan Docker, Redshift ni internet, por lo que corren rápido.
 
 **Esquema estrella**
 
@@ -380,17 +413,17 @@ Para cada decisión se indica la opción elegida (en el título), las alternativ
 **Carga idempotente (DELETE + INSERT por día)**
 
 - Alternativa descartada: insertar sin borrar.
-- Por qué se eligió esta opción: permite volver a ejecutar un día sin duplicar filas. Tal como se recomienda en la cursada, la dimensión, de 143 filas, se reemplaza completa en cada ejecución (carga full), mientras que los hechos, que crecen cada día, se cargan en forma incremental.
+- Por qué se eligió esta opción: permite volver a ejecutar un día sin duplicar filas. Siguiendo una práctica habitual, la dimensión, de 143 filas, se reemplaza completa en cada ejecución (carga full), mientras que los hechos, que crecen cada día, se cargan en forma incremental.
 
 **`catchup=True` con `max_active_runs=1`**
 
-- Alternativa descartada: `catchup=False` (ejemplo de la cursada).
+- Alternativa descartada: `catchup=False` (configuración habitual en los ejemplos de Airflow).
 - Por qué se eligió esta opción: la PC se apaga por la noche. Con esta configuración, Airflow completa los días faltantes de a uno y en orden; con `catchup=False` quedarían días sin datos. Es seguro gracias a la carga idempotente. Se comprobó en varias oportunidades, la última el 15/12/2026.
 
 **Airflow 3 en Docker Compose con LocalExecutor**
 
 - Alternativa descartada: CeleryExecutor u otros orquestadores.
-- Por qué se eligió esta opción: es la generación de Airflow vista en la cursada y el LocalExecutor resulta suficiente para la ejecución en una sola PC. Los reintentos (2 cada 5 minutos) permitieron completar las ejecuciones ante cortes de conexión, lo que se comprobó el 11/12/2026.
+- Por qué se eligió esta opción: es la generación actual de Airflow y el LocalExecutor resulta suficiente para la ejecución en una sola PC. Los reintentos (2 cada 5 minutos) permitieron completar las ejecuciones ante cortes de conexión, lo que se comprobó el 11/12/2026.
 
 **Consultas a Open-Meteo en grupos de 50 volcanes**
 
@@ -407,8 +440,7 @@ menor complejidad y costo.
 **Airflow y Redshift, sin Spark ni Databricks**
 
 - Alternativa descartada: un lakehouse como Databricks, o procesamiento distribuido con Spark.
-- Por qué se eligió esta opción: el volumen diario (3432 filas) puede procesarse en una sola máquina. En línea con lo visto en
-la cursada, se opta por empezar con una arquitectura simple y escalar cuando los datos lo requieran.
+- Por qué se eligió esta opción: el volumen diario (3432 filas) puede procesarse en una sola máquina. Se opta por empezar con una arquitectura simple y escalar cuando los datos lo requieran.
 
 **Credenciales sólo en el archivo `.env`**
 
@@ -424,12 +456,14 @@ la cursada, se opta por empezar con una arquitectura simple y escalar cuando los
 
 ➢ La ejecución está pensada para una sola PC (LocalExecutor).
 
+➢ Los archivos Parquet de staging se guardan en una carpeta local; en un entorno productivo convendría un almacenamiento de objetos como S3.
+
 ➢ La dimensión se reemplaza completa en cada ejecución; con un catálogo de mayor tamaño convendría una actualización incremental (upsert). Los hechos, en cambio, ya son incrementales.
 
-➢ No se implementó la cuarentena de registros erróneos (tercera severidad vista en la cursada).
+➢ No se implementó la cuarentena de registros erróneos (separar los registros con errores en otra tabla para su revisión).
 
 ➢ No se implementaron controles de frescura (que el dato llegue a tiempo) ni de volumen (que la
-cantidad de filas sea similar a la de días anteriores), mencionados en la cursada como parte de la
+cantidad de filas sea similar a la de días anteriores), habituales como parte de la
 observabilidad de los datos.
 
 ➢ El puerto de Redshift (5439) puede estar bloqueado en redes institucionales, por lo que la ejecución debe realizarse desde otra red.
